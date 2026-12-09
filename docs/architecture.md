@@ -1,0 +1,62 @@
+# Architecture
+
+## Request flow
+
+1. **API** (`api/`) authenticates the caller (API key or JWT), checks the role, validates the body and applies a per-user rate limit. Thread ids are `"{user}:{uuid}"`; a thread is loaded only if it belongs to the caller.
+2. **Agent** (`agent/graph.py`) runs a LangGraph state graph with the thread's checkpoint:
+
+| Node | What it does |
+| --- | --- |
+| `screen` | Flags prompt-injection attempts (for review only) and routes personal-record questions to a fixed reply |
+| `condense` | Rewrites a follow-up into a standalone question from the last 4 turns |
+| `retrieve` | Hybrid search restricted to current document versions |
+| `grade` | Labels evidence relevant / irrelevant / ambiguous (small model) |
+| `rewrite` | Rewrites the query in policy vocabulary, at most once |
+| `generate` | Structured answer (`status`, `answer`, `used_sources`, `unanswered_parts`) from `<policy_context>` only |
+| `check` | Validates citation markers and numbers against the sources |
+| `revise` | One regeneration listing the unsupported sentences |
+| `finalize` | Builds citations from the sources, adds the disclaimer / HR contact, appends the turn to memory |
+
+The request costs at most 2 retrievals and 2 generations. `recursion_limit` and a time budget are backstops.
+
+3. **Streaming**: `/chat/stream` emits stage events while the graph runs and streams the answer text only after it has passed the output checks, so a user never sees an unchecked claim.
+
+## Retrieval
+
+- **Vector**: pgvector HNSW cosine index on Postgres; brute-force NumPy cosine on SQLite.
+- **BM25**: `rank_bm25` over title + section path + chunk text, rebuilt in memory whenever `corpus_state.version` changes (every ingest, new version or retirement bumps it).
+- **Fusion**: Reciprocal Rank Fusion, `score = sum(w_r / (60 + rank_r))`, default weights 0.6 vector / 0.4 BM25.
+- **Rerank**: FlashRank `ms-marco-MiniLM-L-12-v2` on the top 20, keep 6 with score >= 0.30. If the reranker is unavailable, the fused order is used.
+- Every knob lives in `configs/*.yaml`, so the eval pipeline can compare settings.
+
+## Ingestion
+
+`register -> parse -> chunk -> embed -> index -> verify`, recorded step by step in `ingestion_job`.
+
+- **Parse** (PyMuPDF): text per page with font sizes; tables become Markdown; lines in the top/bottom page margins and lines repeated on most pages are dropped; headings are detected from size, bold and numbering (`3.2 Carry forward`).
+- **Chunk**: section-aware, never across a heading except that sections under 40 tokens fold into the next one; long sections split on sentence boundaries with overlap. The embedding text gets a header `[Title vN · section path]`.
+- **Index**: in one transaction, insert chunks, mark the new version current, end-date and remove chunks of the previous version, bump the corpus version.
+- **Verify**: three smoke queries from the document's own headings must find the document.
+- Failures carry a code (`PDF_ENCRYPTED`, `PDF_CORRUPT`, `NO_TEXT_AFTER_OCR`, ...) and leave the previous version current.
+
+## Data model
+
+`document` 1-n `document_version` 1-n `chunk` (+ `ingestion_job`), plus `thread`, `message_log` (redacted), `feedback`, `eval_run`, `corpus_state`. LangGraph manages its own checkpoint tables.
+
+## Safety
+
+- Policy text and user text are wrapped in tags and declared as data in the system prompt.
+- The model's output is parsed into a schema; citations are built server-side from `used_sources`.
+- Numbers in the answer must appear in a cited source (`agent/safety.py`).
+- Chunks with instruction-like text are flagged `suspicious` at ingestion for admin review.
+- Logs are JSON, PII-redacted (email, phone, PAN, Aadhaar-pattern, IFSC, account and card numbers) and never include credentials.
+- `hr-assistant purge` deletes threads past `RETENTION_DAYS`.
+
+## Swapping components
+
+| Component | How |
+| --- | --- |
+| LLM | Any OpenAI-compatible endpoint via `OPENAI_BASE_URL` (Azure OpenAI, Groq, vLLM, Ollama) or a new class in `core/providers.py` |
+| Embeddings | `EMBEDDING_MODEL` / `EMBEDDING_DIM`; re-ingest after changing |
+| Vector store | Postgres + pgvector by default; another store means a new `_vector` implementation in `retrieval/retriever.py` |
+| Checkpoints | `CHECKPOINT_URL`: `sqlite:///...`, `postgresql://...` or `memory` |

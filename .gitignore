@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local data and secrets
+.env
+data/*.db
+data/*.db-*
+data/store/
+reports/
+# Web
+web/node_modules/
+web/.next/
+web/.env.local
+web/next-env.d.ts
+web/tsconfig.tsbuildinfo
+web/AGENTS.md
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

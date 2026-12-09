@@ -1,0 +1,4 @@
+# Straight pipeline (MVP path): no evidence grading, rewrite or clarification.
+extends: base.yaml
+agent:
+  corrective: false

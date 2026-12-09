@@ -1,0 +1,64 @@
+# Full stack: Postgres + pgvector, API, ingestion worker, web app.
+#   cp .env.example .env   (add OPENAI_API_KEY)
+#   docker compose up -d --build
+#   docker compose run --rm api hr-assistant ingest-dir data/raw
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: hr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hr-local-only}
+      POSTGRES_DB: hr_assistant
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hr -d hr_assistant"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://hr:${POSTGRES_PASSWORD:-hr-local-only}@db:5432/hr_assistant
+      CHECKPOINT_URL: postgresql://hr:${POSTGRES_PASSWORD:-hr-local-only}@db:5432/hr_assistant
+      STORAGE_DIR: /app/data/store
+      INGEST_INLINE: "false"
+    volumes:
+      - store:/app/data/store
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["hr-assistant", "worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://hr:${POSTGRES_PASSWORD:-hr-local-only}@db:5432/hr_assistant
+      CHECKPOINT_URL: postgresql://hr:${POSTGRES_PASSWORD:-hr-local-only}@db:5432/hr_assistant
+      STORAGE_DIR: /app/data/store
+    volumes:
+      - store:/app/data/store
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  store:

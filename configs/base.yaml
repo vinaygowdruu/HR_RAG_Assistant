@@ -1,0 +1,30 @@
+# Default retrieval / agent settings. Every eval run records the hash of the resolved config.
+prompt_version: v1
+
+retrieval:
+  vector_k: 20
+  bm25_k: 20
+  rrf_k: 60
+  weight_vector: 0.6
+  weight_bm25: 0.4
+  rerank: true
+  rerank_model: ms-marco-MiniLM-L-12-v2
+  rerank_candidates: 20
+  final_k: 6
+  min_rerank_score: 0.30   # below this, evidence counts as missing (abstention trigger)
+  compression: false
+
+agent:
+  query_condense: true
+  history_turns: 4
+  corrective: true         # grade evidence, rewrite once, ask to clarify
+  max_rewrites: 1
+  max_revisions: 1
+  request_budget_s: 25
+  recursion_limit: 12
+
+chunking:
+  target_tokens: 500
+  max_tokens: 600
+  overlap_tokens: 80
+  min_section_tokens: 40

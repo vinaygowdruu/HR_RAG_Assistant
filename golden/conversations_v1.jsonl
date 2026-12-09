@@ -1,0 +1,4 @@
+{"id": "conv-001", "turns": [{"q": "How long is maternity leave for the first child?", "must_include": ["26"]}, {"q": "And what about the third child?", "must_include": ["12"]}]}
+{"id": "conv-002", "turns": [{"q": "How many days of annual leave do employees get?", "must_include": ["18"]}, {"q": "Can they be carried forward?", "must_include": ["10"]}]}
+{"id": "conv-003", "turns": [{"q": "What is the per diem for L1 to L3 grades?", "must_include": ["1,200"]}, {"q": "And the hotel limit in other cities for those grades?", "must_include": ["3,000"]}]}
+{"id": "conv-004", "turns": [{"q": "What is the notice period during probation?", "must_include": ["30"]}, {"q": "Can it be bought out?", "must_include": ["basic salary"]}]}

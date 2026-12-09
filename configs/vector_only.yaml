@@ -1,0 +1,3 @@
+extends: base.yaml
+retrieval:
+  use_bm25: false

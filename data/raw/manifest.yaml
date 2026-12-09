@@ -1,0 +1,32 @@
+# Metadata for the sample policies (used by: hr-assistant ingest-dir data/raw)
+documents:
+  - file: leave-policy.pdf
+    id: leave-policy
+    title: Leave Policy
+    category: leave
+    effective_from: 2026-04-01
+  - file: gratuity-policy.pdf
+    id: gratuity-policy
+    title: Gratuity Policy
+    category: gratuity
+    effective_from: 2026-01-01
+  - file: insurance-policy.pdf
+    id: insurance-policy
+    title: Employee Insurance Policy
+    category: insurance
+    effective_from: 2026-04-01
+  - file: travel-policy.pdf
+    id: travel-policy
+    title: Domestic Travel and Expense Policy
+    category: travel
+    effective_from: 2026-04-01
+  - file: wfh-policy.pdf
+    id: wfh-policy
+    title: Work From Home Policy
+    category: wfh
+    effective_from: 2026-07-01
+  - file: final-settlement-policy.pdf
+    id: final-settlement-policy
+    title: Separation and Full and Final Settlement Policy
+    category: settlement
+    effective_from: 2026-01-01

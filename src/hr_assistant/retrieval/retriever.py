@@ -1,0 +1,248 @@
+"""Hybrid retriever: vector + BM25 in parallel, Reciprocal Rank Fusion, FlashRank rerank.
+
+    score(d) = sum_r  w_r / (rrf_k + rank_r(d))
+
+Only chunks of *current* document versions are ever returned.
+"""
+
+from __future__ import annotations
+
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+from sqlalchemy import text
+
+from ..core.db import get_engine, session_scope
+from ..core.logging import get_logger
+from ..core.providers import get_embedder
+from ..core.schemas import RetrievedChunk
+from ..core.settings import RetrievalConfig, get_settings
+from .corpus import CorpusSnapshot, bm25_tokens, corpus_cache
+
+log = get_logger(__name__)
+_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retrieval")
+
+
+@dataclass
+class Filters:
+    categories: list[str] | None = None
+    document_ids: list[str] | None = None
+
+    def allows(self, meta) -> bool:
+        if self.categories and meta.category not in self.categories:
+            return False
+        return not (self.document_ids and meta.document_id not in self.document_ids)
+
+
+def rrf_fuse(
+    rankings: dict[str, list[str]], weights: dict[str, float], k: int = 60
+) -> list[tuple[str, float]]:
+    """Fuse ranked id lists. ``rankings[name]`` is best-first."""
+    scores: dict[str, float] = {}
+    for name, ids in rankings.items():
+        w = weights.get(name, 1.0)
+        for rank, cid in enumerate(ids, start=1):
+            scores[cid] = scores.get(cid, 0.0) + w / (k + rank)
+    return sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+
+
+class Reranker:
+    def __init__(self, model: str):
+        self.model = model
+        self._ranker = None
+        self.available = True
+
+    def _get(self):
+        if self._ranker is None and self.available:
+            try:
+                from flashrank import Ranker
+
+                self._ranker = Ranker(model_name=self.model, cache_dir=get_settings().storage_dir + "/models")
+            except Exception as exc:  # noqa: BLE001 - optional dependency / model download
+                log.warning("reranker unavailable, using fused order: %s", exc)
+                self.available = False
+        return self._ranker
+
+    def score(self, query: str, passages: list[tuple[str, str]]) -> dict[str, float] | None:
+        ranker = self._get()
+        if ranker is None:
+            return None
+        from flashrank import RerankRequest
+
+        results = ranker.rerank(
+            RerankRequest(query=query, passages=[{"id": i, "text": t} for i, t in passages])
+        )
+        return {r["id"]: float(r["score"]) for r in results}
+
+
+@lru_cache(maxsize=4)
+def _reranker(model: str) -> Reranker:
+    return Reranker(model)
+
+
+class HybridRetriever:
+    def __init__(self, config: RetrievalConfig | None = None):
+        self.config = config or get_settings().run_config().retrieval
+        self.last_debug: dict = {}
+
+    # ---------------------------------------------------------------- individual retrievers
+
+    def _vector(self, query: str, snap: CorpusSnapshot, k: int, filters: Filters) -> list[str]:
+        qvec = get_embedder().embed_query(query)
+        if snap.embeddings is not None:
+            q = np.asarray(qvec, dtype=np.float32)
+            q /= np.linalg.norm(q) or 1.0
+            sims = snap.embeddings @ q
+            order = np.argsort(-sims)
+            out = []
+            for idx in order:
+                meta = snap.metas[int(idx)]
+                if filters.allows(meta):
+                    out.append(meta.chunk_id)
+                if len(out) >= k:
+                    break
+            return out
+        if get_engine().dialect.name == "postgresql":
+            limit = k * 3 if (filters.categories or filters.document_ids) else k
+            sql = text(
+                "SELECT c.id FROM chunk c JOIN document_version v ON v.id = c.version_id "
+                "WHERE v.is_current ORDER BY c.embedding <=> CAST(:q AS vector) LIMIT :k"
+            )
+            qliteral = "[" + ",".join(f"{x:.7f}" for x in qvec) + "]"
+            with session_scope() as s:
+                ids = list(s.scalars(sql, {"q": qliteral, "k": limit}))
+            return [i for i in ids if i in snap.by_id and filters.allows(snap.by_id[i])][:k]
+        return []
+
+    def _bm25(self, query: str, snap: CorpusSnapshot, k: int, filters: Filters) -> list[str]:
+        if snap.bm25 is None:
+            return []
+        tokens = bm25_tokens(query)
+        if not tokens:
+            return []
+        scores = snap.bm25.get_scores(tokens)
+        order = np.argsort(-scores)
+        out = []
+        for idx in order:
+            if scores[idx] <= 0:
+                break
+            meta = snap.metas[int(idx)]
+            if filters.allows(meta):
+                out.append(meta.chunk_id)
+            if len(out) >= k:
+                break
+        return out
+
+    # ---------------------------------------------------------------- public API
+
+    def search(
+        self,
+        query: str,
+        filters: Filters | None = None,
+        *,
+        apply_threshold: bool = True,
+        final_k: int | None = None,
+    ) -> list[RetrievedChunk]:
+        cfg = self.config
+        filters = filters or Filters()
+        snap = corpus_cache.get()
+        if len(snap) == 0:
+            self.last_debug = {"empty_corpus": True}
+            return []
+
+        futures = {}
+        if cfg.use_vector:
+            futures["vector"] = _pool.submit(self._vector, query, snap, cfg.vector_k, filters)
+        if cfg.use_bm25:
+            futures["bm25"] = _pool.submit(self._bm25, query, snap, cfg.bm25_k, filters)
+        rankings = {name: f.result() for name, f in futures.items()}
+        fused = rrf_fuse(rankings, {"vector": cfg.weight_vector, "bm25": cfg.weight_bm25}, cfg.rrf_k)
+
+        vec_rank = {cid: i for i, cid in enumerate(rankings.get("vector", []), start=1)}
+        bm_rank = {cid: i for i, cid in enumerate(rankings.get("bm25", []), start=1)}
+        candidates = fused[: cfg.rerank_candidates]
+        results: list[RetrievedChunk] = []
+        for cid, score in candidates:
+            m = snap.by_id[cid]
+            results.append(
+                RetrievedChunk(
+                    chunk_id=cid,
+                    document_id=m.document_id,
+                    version_id=m.version_id,
+                    doc_title=m.doc_title,
+                    version_no=m.version_no,
+                    category=m.category,
+                    section_path=m.section_path,
+                    page_start=m.page_start,
+                    page_end=m.page_end,
+                    text=m.text,
+                    effective_from=m.effective_from,
+                    vector_rank=vec_rank.get(cid),
+                    bm25_rank=bm_rank.get(cid),
+                    fused_score=round(score, 6),
+                )
+            )
+
+        reranked = False
+        if cfg.rerank and results:
+            scores = _reranker(cfg.rerank_model).score(
+                query, [(r.chunk_id, f"{r.section_path}\n{r.text}") for r in results]
+            )
+            if scores is not None:
+                reranked = True
+                for r in results:
+                    r.rerank_score = round(scores.get(r.chunk_id, 0.0), 6)
+                results.sort(key=lambda r: r.rerank_score or 0.0, reverse=True)
+
+        if apply_threshold:
+            if reranked:
+                results = [r for r in results if (r.rerank_score or 0) >= cfg.min_rerank_score]
+            elif cfg.min_fused_score:
+                results = [r for r in results if r.fused_score >= cfg.min_fused_score]
+
+        results = results[: final_k or cfg.final_k]
+        if cfg.compression:
+            results = [self._compress(query, r) for r in results]
+        self.last_debug = {
+            "vector": rankings.get("vector", [])[:10],
+            "bm25": rankings.get("bm25", [])[:10],
+            "reranked": reranked,
+            "returned": [r.chunk_id for r in results],
+            "corpus_version": snap.version,
+        }
+        return results
+
+    def _compress(self, query: str, chunk: RetrievedChunk) -> RetrievedChunk:
+        """Keep sentences similar to the query (plus one neighbour). Tables are kept whole."""
+        if chunk.text.lstrip().startswith("|") or len(chunk.text) < 1200:
+            return chunk
+        sentences = re.split(r"(?<=[.!?])\s+", chunk.text)
+        emb = get_embedder()
+        q = np.asarray(emb.embed_query(query))
+        vecs = np.asarray(emb.embed_documents(sentences))
+        sims = vecs @ q / ((np.linalg.norm(vecs, axis=1) * (np.linalg.norm(q) or 1.0)) + 1e-9)
+        keep = set()
+        for i, s in enumerate(sims):
+            if s >= self.config.compression_threshold:
+                keep.update({i - 1, i, i + 1})
+        kept = [sentences[i] for i in sorted(keep) if 0 <= i < len(sentences)]
+        return chunk.model_copy(update={"text": " ".join(kept) or chunk.text})
+
+
+_default: HybridRetriever | None = None
+
+
+def get_retriever() -> HybridRetriever:
+    global _default
+    if _default is None:
+        _default = HybridRetriever()
+    return _default
+
+
+def reset_retriever() -> None:
+    global _default
+    _default = None
+    corpus_cache.invalidate()
