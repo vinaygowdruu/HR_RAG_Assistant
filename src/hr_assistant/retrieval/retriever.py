@@ -2,12 +2,16 @@
 
     score(d) = sum_r  w_r / (rrf_k + rank_r(d))
 
+With multi-query retrieval, every extra query adds its own vector and BM25 lists to the same
+fusion, and scores are divided by the total query weight so thresholds keep their meaning.
+
 Only chunks of *current* document versions are ever returned.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -145,7 +149,10 @@ class HybridRetriever:
         *,
         apply_threshold: bool = True,
         final_k: int | None = None,
+        extra_queries: Sequence[str] = (),
     ) -> list[RetrievedChunk]:
+        """Search for ``query``. ``extra_queries`` (rephrasings) are fused in; reranking and
+        compression always use the original query."""
         cfg = self.config
         filters = filters or Filters()
         snap = corpus_cache.get()
@@ -153,13 +160,23 @@ class HybridRetriever:
             self.last_debug = {"empty_corpus": True}
             return []
 
+        queries = [query, *[q for q in dict.fromkeys(extra_queries) if q and q != query]]
         futures = {}
-        if cfg.use_vector:
-            futures["vector"] = _pool.submit(self._vector, query, snap, cfg.vector_k, filters)
-        if cfg.use_bm25:
-            futures["bm25"] = _pool.submit(self._bm25, query, snap, cfg.bm25_k, filters)
+        weights: dict[str, float] = {}
+        for i, q in enumerate(queries):
+            suffix = "" if i == 0 else f"#{i}"
+            qw = 1.0 if i == 0 else cfg.multi_query_weight
+            if cfg.use_vector:
+                futures["vector" + suffix] = _pool.submit(self._vector, q, snap, cfg.vector_k, filters)
+                weights["vector" + suffix] = cfg.weight_vector * qw
+            if cfg.use_bm25:
+                futures["bm25" + suffix] = _pool.submit(self._bm25, q, snap, cfg.bm25_k, filters)
+                weights["bm25" + suffix] = cfg.weight_bm25 * qw
         rankings = {name: f.result() for name, f in futures.items()}
-        fused = rrf_fuse(rankings, {"vector": cfg.weight_vector, "bm25": cfg.weight_bm25}, cfg.rrf_k)
+        fused = rrf_fuse(rankings, weights, cfg.rrf_k)
+        total_weight = 1.0 + cfg.multi_query_weight * (len(queries) - 1)
+        if total_weight > 0 and len(queries) > 1:
+            fused = [(cid, score / total_weight) for cid, score in fused]
 
         vec_rank = {cid: i for i, cid in enumerate(rankings.get("vector", []), start=1)}
         bm_rank = {cid: i for i, cid in enumerate(rankings.get("bm25", []), start=1)}
@@ -209,6 +226,7 @@ class HybridRetriever:
         self.last_debug = {
             "vector": rankings.get("vector", [])[:10],
             "bm25": rankings.get("bm25", [])[:10],
+            "queries": queries,
             "reranked": reranked,
             "returned": [r.chunk_id for r in results],
             "corpus_version": snap.version,

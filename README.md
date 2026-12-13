@@ -7,7 +7,7 @@ A retrieval-augmented assistant that answers employee questions about company HR
 ## Features
 
 - **Grounded answers with citations.** Structured output forces source markers; the server builds citations from the sources actually supplied, so the model cannot invent a document or page.
-- **Hybrid retrieval.** pgvector similarity + BM25 keyword search, fused with Reciprocal Rank Fusion and reranked with FlashRank.
+- **Hybrid retrieval.** pgvector similarity + BM25 keyword search, fused with Reciprocal Rank Fusion and reranked with FlashRank. Optional multi-query retrieval also searches three LLM rephrasings of the question and fuses all the lists.
 - **Corrective agent (CRAG-style).** A LangGraph state graph grades the evidence, rewrites the query once if nothing relevant came back, asks a clarifying question when a request is ambiguous, and abstains otherwise. Every loop is capped.
 - **Output checks.** Citation markers must reference real sources, and every number in an answer must appear in a cited passage. Unsupported sentences trigger one revision, then are removed.
 - **Versioned documents.** Re-uploading the same file is a no-op; a new version replaces the old one in one transaction, so answers never mix versions. Retiring a document removes it from answers immediately.
@@ -159,7 +159,8 @@ curl -s localhost:8000/v1/chat -H "X-API-Key: change-me-employee" \
 ```bash
 hr-assistant eval run                              # golden/v1.jsonl with configs/base.yaml
 hr-assistant eval run --config configs/no_rerank.yaml
-hr-assistant eval run --retrieval-only             # no LLM calls
+hr-assistant eval run --config configs/multi_query.yaml   # with multi-query retrieval
+hr-assistant eval run --retrieval-only             # no LLM calls (multi-query configs make one small-model call per question)
 hr-assistant eval compare reports/<run_a> reports/<run_b>
 ```
 
@@ -168,7 +169,7 @@ Each run writes `reports/<run_id>/` with `per_query.csv`, `summary.json` and `re
 ## Development
 
 ```bash
-pytest                      # 48 tests, offline (SQLite + stand-in models)
+pytest                      # 57 tests, offline (SQLite + stand-in models)
 TEST_DATABASE_URL=postgresql+psycopg://hr:hr@localhost:5432/hr_test \
 TEST_CHECKPOINT_URL=postgresql://hr:hr@localhost:5432/hr_test pytest    # same suite on Postgres
 ruff check src tests scripts && ruff format src tests scripts

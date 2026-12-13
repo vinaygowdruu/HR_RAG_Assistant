@@ -47,6 +47,7 @@ When you replace the sample policies with your own, write a new dataset (start w
 ```bash
 hr-assistant eval run --config configs/base.yaml          # baseline
 hr-assistant eval run --config configs/no_rerank.yaml     # experiment
+hr-assistant eval run --config configs/multi_query.yaml   # experiment: multi-query retrieval
 hr-assistant eval compare reports/<baseline> reports/<experiment>
 ```
 

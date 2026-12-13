@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ..agent.graph import load_prompts
 from ..agent.service import AssistantService
 from ..core.db import EvalRun, session_scope
 from ..core.settings import RunConfig
 from ..retrieval.corpus import corpus_cache
+from ..retrieval.multi_query import expand_query
 from ..retrieval.retriever import HybridRetriever
 from .metrics import (
     fact_present,
@@ -122,7 +124,15 @@ def evaluate(
         if not item.get("abstain"):
             relevant = relevant_chunks(item)
             t0 = time.perf_counter()
-            got = [c.chunk_id for c in retriever.search(item["question"], apply_threshold=False, final_k=10)]
+            extra: list[str] = []
+            if config.retrieval.multi_query:
+                extra, _ = expand_query(
+                    item["question"],
+                    config.retrieval.multi_query_count,
+                    load_prompts(config.prompt_version)["multi_query"]["system"],
+                )
+            hits = retriever.search(item["question"], apply_threshold=False, final_k=10, extra_queries=extra)
+            got = [c.chunk_id for c in hits]
             row.update(
                 {
                     "retrieval_ms": int((time.perf_counter() - t0) * 1000),

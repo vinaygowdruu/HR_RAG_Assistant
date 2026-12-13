@@ -1,0 +1,4 @@
+extends: base.yaml
+retrieval:
+  multi_query: true        # search 3 rephrasings of the question as well, fuse with RRF
+  multi_query_count: 3

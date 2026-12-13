@@ -25,6 +25,7 @@ from ..core.logging import get_logger
 from ..core.providers import get_llm
 from ..core.schemas import AnswerDraft, EvidenceGrade
 from ..core.settings import RunConfig, get_settings
+from ..retrieval.multi_query import expand_query
 from ..retrieval.retriever import HybridRetriever
 from .safety import (
     NO_EVIDENCE_REPLY,
@@ -42,6 +43,7 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[BaseMessage], add_messages]  # thread history (checkpointed)
     question: str
     standalone_q: str
+    search_queries: list[str]
     chunks: list[dict]
     grade: Literal["relevant", "irrelevant", "ambiguous"] | None
     clarifying_question: str | None
@@ -120,6 +122,7 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "grade": None,
             "clarifying_question": None,
             "unsupported": [],
+            "search_queries": [],
             "result": {},
             "usage": {"tokens_in": 0, "tokens_out": 0, "models": []},
             "started_at": time.monotonic(),
@@ -146,8 +149,20 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             return {"standalone_q": state["question"]}
 
     def retrieve(state: AgentState) -> dict:
-        chunks = retriever.search(state.get("standalone_q") or state["question"])
-        return {"chunks": [c.model_dump(mode="json") for c in chunks]}
+        q = state.get("standalone_q") or state["question"]
+        rcfg = retriever.config
+        update: dict[str, Any] = {}
+        extra: list[str] = []
+        if rcfg.multi_query and not out_of_time(state):
+            extra, res = expand_query(q, rcfg.multi_query_count, prompts["multi_query"]["system"])
+            if res is not None:
+                update["usage"] = _add_usage(state, res)
+        chunks = retriever.search(q, extra_queries=extra)
+        return {
+            "chunks": [c.model_dump(mode="json") for c in chunks],
+            "search_queries": [q, *extra],
+            **update,
+        }
 
     def grade(state: AgentState) -> dict:
         chunks = state.get("chunks") or []
@@ -301,6 +316,7 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "hr_contact": settings.hr_contact if status in ("no_evidence", "partial") else None,
             "chunk_ids": [c["chunk_id"] for c in chunks],
             "standalone_q": state.get("standalone_q"),
+            "search_queries": state.get("search_queries") or [],
             "flags": flags,
             "grade": state.get("grade"),
             "rewrites": state.get("rewrites", 0),

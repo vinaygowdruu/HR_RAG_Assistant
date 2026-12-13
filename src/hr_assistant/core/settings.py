@@ -33,6 +33,9 @@ class RetrievalConfig(BaseModel):
     min_fused_score: float = 0.0
     compression: bool = False
     compression_threshold: float = 0.5
+    multi_query: bool = False  # also search LLM rephrasings of the question and fuse with RRF
+    multi_query_count: int = 3
+    multi_query_weight: float = 1.0  # RRF weight of each rephrasing relative to the original query
 
 
 class AgentConfig(BaseModel):

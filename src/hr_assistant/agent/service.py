@@ -206,7 +206,15 @@ class AssistantService:
             trace_id=trace_id,
             debug={
                 k: result.get(k)
-                for k in ("standalone_q", "grade", "rewrites", "revisions", "chunk_ids", "flags")
+                for k in (
+                    "standalone_q",
+                    "search_queries",
+                    "grade",
+                    "rewrites",
+                    "revisions",
+                    "chunk_ids",
+                    "flags",
+                )
             },
         )
 

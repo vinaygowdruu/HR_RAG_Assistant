@@ -288,6 +288,16 @@ class FakeChat:
                 if word in q.lower():
                     extra.append(syn)
             return LLMResult(f"{q} {' '.join(extra)}".strip(), self.model)
+        if task == "multi_query":
+            q = payload["question"]
+            terms = " ".join(w for w in tokenize(q) if w not in _GENERIC)
+            synonyms = " ".join(syn for word, syn in _SYNONYMS.items() if word in q.lower())
+            variants = [
+                f"{terms} {synonyms}".strip(),
+                f"{terms} policy rules",
+                f"{synonyms or terms} eligibility",
+            ]
+            return LLMResult("\n".join(variants[: payload.get("n", 3)]), self.model)
         return LLMResult("", self.model)
 
     def structured(self, task, system, user, schema, *, role="answer", payload=None) -> LLMResult:

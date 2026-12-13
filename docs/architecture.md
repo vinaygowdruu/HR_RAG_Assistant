@@ -9,7 +9,7 @@
 | --- | --- |
 | `screen` | Flags prompt-injection attempts (for review only) and routes personal-record questions to a fixed reply |
 | `condense` | Rewrites a follow-up into a standalone question from the last 4 turns |
-| `retrieve` | Hybrid search restricted to current document versions |
+| `retrieve` | Hybrid search restricted to current document versions (plus rephrasings when multi-query is on) |
 | `grade` | Labels evidence relevant / irrelevant / ambiguous (small model) |
 | `rewrite` | Rewrites the query in policy vocabulary, at most once |
 | `generate` | Structured answer (`status`, `answer`, `used_sources`, `unanswered_parts`) from `<policy_context>` only |
@@ -17,7 +17,7 @@
 | `revise` | One regeneration listing the unsupported sentences |
 | `finalize` | Builds citations from the sources, adds the disclaimer / HR contact, appends the turn to memory |
 
-The request costs at most 2 retrievals and 2 generations. `recursion_limit` and a time budget are backstops.
+The request costs at most 2 retrievals and 2 generations (with multi-query on, each retrieval adds one small-model call for the rephrasings). `recursion_limit` and a time budget are backstops.
 
 3. **Streaming**: `/chat/stream` emits stage events while the graph runs and streams the answer text only after it has passed the output checks, so a user never sees an unchecked claim.
 
@@ -26,6 +26,7 @@ The request costs at most 2 retrievals and 2 generations. `recursion_limit` and 
 - **Vector**: pgvector HNSW cosine index on Postgres; brute-force NumPy cosine on SQLite.
 - **BM25**: `rank_bm25` over title + section path + chunk text, rebuilt in memory whenever `corpus_state.version` changes (every ingest, new version or retirement bumps it).
 - **Fusion**: Reciprocal Rank Fusion, `score = sum(w_r / (60 + rank_r))`, default weights 0.6 vector / 0.4 BM25.
+- **Multi-query** (`retrieval.multi_query`, off by default): the small model writes `multi_query_count` (3) rephrasings of the question in policy vocabulary. Each one gets its own vector and BM25 lists in the same RRF fusion (weight `multi_query_weight` relative to the original), and fused scores are divided by the total query weight so `min_fused_score` keeps its meaning. Reranking, compression and the debug ranks use the original question. If the expansion call fails or the time budget is low, the original question is searched alone. The queries used are returned in the turn's `search_queries` debug field. Costs one extra small-model call per retrieval.
 - **Rerank**: FlashRank `ms-marco-MiniLM-L-12-v2` on the top 20, keep 6 with score >= 0.30. If the reranker is unavailable, the fused order is used.
 - Every knob lives in `configs/*.yaml`, so the eval pipeline can compare settings.
 

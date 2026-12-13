@@ -13,6 +13,9 @@ retrieval:
   final_k: 6
   min_rerank_score: 0.30   # below this, evidence counts as missing (abstention trigger)
   compression: false
+  multi_query: false       # also search LLM rephrasings of the question (see configs/multi_query.yaml)
+  multi_query_count: 3
+  multi_query_weight: 1.0
 
 agent:
   query_condense: true
