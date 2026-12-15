@@ -35,6 +35,7 @@ class RetrievalConfig(BaseModel):
     compression_threshold: float = 0.5
     multi_query: bool = False  # also search LLM rephrasings of the question and fuse with RRF
     multi_query_count: int = 3
+    parent_child: bool = False  # search small child passages, return the parent chunk they belong to
     multi_query_weight: float = 1.0  # RRF weight of each rephrasing relative to the original query
 
 
@@ -53,6 +54,7 @@ class ChunkingConfig(BaseModel):
     max_tokens: int = 600
     overlap_tokens: int = 80
     min_section_tokens: int = 40  # sections shorter than this merge with the next one
+    child_tokens: int = 120  # size of the child passages used by retrieval.parent_child
 
 
 class RunConfig(BaseModel):

@@ -1,0 +1,4 @@
+extends: base.yaml
+retrieval:
+  parent_child: true       # search ~120-token passages, return the chunk they belong to
+# Needs child passages: run `hr-assistant index-children` once for documents already indexed.

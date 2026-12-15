@@ -136,6 +136,23 @@ class Chunk(Base):
     version: Mapped[DocumentVersion] = relationship(back_populates="chunks")
 
 
+class ChildChunk(Base):
+    """Small passage of a chunk, searched instead of it when ``retrieval.parent_child`` is on.
+
+    Rows go away with their parent chunk (database-level cascade).
+    """
+
+    __tablename__ = "child_chunk"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    chunk_id: Mapped[str] = mapped_column(ForeignKey("chunk.id", ondelete="CASCADE"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list[float] | None] = mapped_column(
+        EmbeddingType(get_settings().embedding_dim), nullable=True
+    )
+
+
 class IngestionJob(Base):
     __tablename__ = "ingestion_job"
 
@@ -277,6 +294,12 @@ def init_db() -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS chunk_embedding_hnsw "
                     "ON chunk USING hnsw (embedding vector_cosine_ops)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS child_chunk_embedding_hnsw "
+                    "ON child_chunk USING hnsw (embedding vector_cosine_ops)"
                 )
             )
     with session_scope() as s:

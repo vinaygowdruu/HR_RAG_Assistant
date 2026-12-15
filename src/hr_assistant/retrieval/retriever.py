@@ -5,13 +5,16 @@
 With multi-query retrieval, every extra query adds its own vector and BM25 lists to the same
 fusion, and scores are divided by the total query weight so thresholds keep their meaning.
 
+With parent-child retrieval, both searches run over small child passages and every hit is mapped
+to its parent chunk before fusion, so the results (and their citations) are still whole chunks.
+
 Only chunks of *current* document versions are ever returned.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -24,7 +27,7 @@ from ..core.logging import get_logger
 from ..core.providers import get_embedder
 from ..core.schemas import RetrievedChunk
 from ..core.settings import RetrievalConfig, get_settings
-from .corpus import CorpusSnapshot, bm25_tokens, corpus_cache
+from .corpus import ChildIndex, ChunkMeta, CorpusSnapshot, bm25_tokens, corpus_cache
 
 log = get_logger(__name__)
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retrieval")
@@ -91,26 +94,46 @@ class HybridRetriever:
     def __init__(self, config: RetrievalConfig | None = None):
         self.config = config or get_settings().run_config().retrieval
         self.last_debug: dict = {}
+        self._warned_no_children = False
 
     # ---------------------------------------------------------------- individual retrievers
 
+    def _index(self, snap: CorpusSnapshot) -> CorpusSnapshot | ChildIndex:
+        """What to search: child passages when parent-child is on and they exist, else chunks."""
+        if not self.config.parent_child:
+            return snap
+        if snap.children is None:
+            if not self._warned_no_children:
+                log.warning(
+                    "parent_child is on but no child passages exist; run: hr-assistant index-children"
+                )
+                self._warned_no_children = True
+            return snap
+        return snap.children
+
+    @staticmethod
+    def _collect(order: Iterable[int], metas: list[ChunkMeta], k: int, filters: Filters) -> list[str]:
+        """First ``k`` distinct allowed chunk ids, best first. Children count once, at their best rank."""
+        out: dict[str, None] = {}
+        for idx in order:
+            meta = metas[int(idx)]
+            if filters.allows(meta):
+                out[meta.chunk_id] = None
+            if len(out) >= k:
+                break
+        return list(out)
+
     def _vector(self, query: str, snap: CorpusSnapshot, k: int, filters: Filters) -> list[str]:
         qvec = get_embedder().embed_query(query)
-        if snap.embeddings is not None:
+        index = self._index(snap)
+        if index.embeddings is not None:
             q = np.asarray(qvec, dtype=np.float32)
             q /= np.linalg.norm(q) or 1.0
-            sims = snap.embeddings @ q
-            order = np.argsort(-sims)
-            out = []
-            for idx in order:
-                meta = snap.metas[int(idx)]
-                if filters.allows(meta):
-                    out.append(meta.chunk_id)
-                if len(out) >= k:
-                    break
-            return out
+            return self._collect(np.argsort(-(index.embeddings @ q)), index.metas, k, filters)
         if get_engine().dialect.name == "postgresql":
             limit = k * 3 if (filters.categories or filters.document_ids) else k
+            if isinstance(index, ChildIndex):
+                return self._pg_children(qvec, index, snap, k, limit, filters)
             sql = text(
                 "SELECT c.id FROM chunk c JOIN document_version v ON v.id = c.version_id "
                 "WHERE v.is_current ORDER BY c.embedding <=> CAST(:q AS vector) LIMIT :k"
@@ -121,24 +144,42 @@ class HybridRetriever:
             return [i for i in ids if i in snap.by_id and filters.allows(snap.by_id[i])][:k]
         return []
 
+    @staticmethod
+    def _pg_children(
+        qvec: Sequence[float], index: ChildIndex, snap: CorpusSnapshot, k: int, limit: int, filters: Filters
+    ) -> list[str]:
+        """pgvector search over child passages, plus whole chunks that have no children yet."""
+        # several passages of one parent can rank together, so fetch more rows than parents needed
+        params = {"q": "[" + ",".join(f"{x:.7f}" for x in qvec) + "]", "k": min(limit * 4, 1000)}
+        hits: list[tuple[str, float]] = []
+        with session_scope() as s:
+            # the HNSW index returns at most ef_search rows (40 by default)
+            s.execute(text("SELECT set_config('hnsw.ef_search', :n, true)"), {"n": str(max(params["k"], 40))})
+            sql = (
+                "SELECT chunk_id, embedding <=> CAST(:q AS vector) AS dist "
+                "FROM child_chunk ORDER BY dist LIMIT :k"
+            )
+            hits += [(r[0], r[1]) for r in s.execute(text(sql), params)]
+            if index.uncovered:
+                sql = (
+                    "WITH c AS MATERIALIZED (SELECT id, embedding FROM chunk WHERE id = ANY(:ids)) "
+                    "SELECT id, embedding <=> CAST(:q AS vector) AS dist FROM c ORDER BY dist LIMIT :k"
+                )
+                hits += [(r[0], r[1]) for r in s.execute(text(sql), {**params, "ids": index.uncovered})]
+        hits.sort(key=lambda h: h[1])
+        ids = dict.fromkeys(cid for cid, _ in hits)
+        return [i for i in ids if i in snap.by_id and filters.allows(snap.by_id[i])][:k]
+
     def _bm25(self, query: str, snap: CorpusSnapshot, k: int, filters: Filters) -> list[str]:
-        if snap.bm25 is None:
+        index = self._index(snap)
+        if index.bm25 is None:
             return []
         tokens = bm25_tokens(query)
         if not tokens:
             return []
-        scores = snap.bm25.get_scores(tokens)
-        order = np.argsort(-scores)
-        out = []
-        for idx in order:
-            if scores[idx] <= 0:
-                break
-            meta = snap.metas[int(idx)]
-            if filters.allows(meta):
-                out.append(meta.chunk_id)
-            if len(out) >= k:
-                break
-        return out
+        scores = index.bm25.get_scores(tokens)
+        order = (i for i in np.argsort(-scores) if scores[i] > 0)
+        return self._collect(order, index.metas, k, filters)
 
     # ---------------------------------------------------------------- public API
 
@@ -228,6 +269,7 @@ class HybridRetriever:
             "bm25": rankings.get("bm25", [])[:10],
             "queries": queries,
             "reranked": reranked,
+            "parent_child": isinstance(self._index(snap), ChildIndex),
             "returned": [r.chunk_id for r in results],
             "corpus_version": snap.version,
         }

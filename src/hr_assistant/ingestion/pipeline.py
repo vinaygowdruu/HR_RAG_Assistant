@@ -16,6 +16,7 @@ from pathlib import Path
 from sqlalchemy import delete, func, select, update
 
 from ..core.db import (
+    ChildChunk,
     Chunk,
     Document,
     DocumentVersion,
@@ -27,7 +28,7 @@ from ..core.db import (
 from ..core.logging import get_logger, log_event
 from ..core.providers import get_embedder
 from ..core.settings import get_settings
-from .chunk import ChunkDraft, chunk_document, chunk_id
+from .chunk import ChunkDraft, chunk_document, chunk_id, split_children, with_header
 from .parse import ParseError, parse_pdf
 
 log = get_logger(__name__)
@@ -150,7 +151,8 @@ def _set_job(job_id: str, **fields) -> None:
 def run_job(job_id: str, *, verify: bool = True) -> dict:
     """Run one ingestion job to completion. Never raises; failures are recorded on the job."""
     settings = get_settings()
-    cfg = settings.run_config().chunking
+    run_cfg = settings.run_config()
+    cfg = run_cfg.chunking
     with session_scope() as s:
         job = s.get(IngestionJob, job_id)
         if job is None:
@@ -182,6 +184,18 @@ def run_job(job_id: str, *, verify: bool = True) -> dict:
 
         _set_job(job_id, step="embed")
         vectors = get_embedder().embed_documents([d.embedding_text(doc_title, version_no) for d in drafts])
+        children: list[ChildDraft] = []
+        if run_cfg.retrieval.parent_child:
+            children = _embed_children(
+                [
+                    ParentText(
+                        chunk_id(version_id, d.ordinal), d.text, doc_title, version_no, d.section_path, vec
+                    )
+                    for d, vec in zip(drafts, vectors, strict=True)
+                ],
+                cfg.child_tokens,
+            )
+            report["child_chunks"] = len(children)
 
         _set_job(job_id, step="index")
         suspicious = 0
@@ -206,6 +220,8 @@ def run_job(job_id: str, *, verify: bool = True) -> dict:
                         embedding=vec,
                     )
                 )
+            s.flush()  # parents first: child rows reference them
+            s.add_all(c.row() for c in children)
             version = s.get(DocumentVersion, version_id)
             previous = s.scalars(
                 select(DocumentVersion).where(
@@ -257,6 +273,90 @@ def run_job(job_id: str, *, verify: bool = True) -> dict:
                 v.status = "failed"
         log_event(log, "ingestion failed", level=40, job_id=job_id, error_code=code)
         return {**report, "error_code": code, "error": detail}
+
+
+@dataclass
+class ParentText:
+    chunk_id: str
+    text: str
+    doc_title: str
+    version_no: int
+    section_path: str
+    embedding: list[float] | None
+
+
+@dataclass
+class ChildDraft:
+    chunk_id: str
+    ordinal: int
+    text: str
+    embedding: list[float]
+
+    def row(self) -> ChildChunk:
+        return ChildChunk(
+            id=f"{self.chunk_id}_{self.ordinal}",
+            chunk_id=self.chunk_id,
+            ordinal=self.ordinal,
+            text=self.text,
+            embedding=self.embedding,
+        )
+
+
+def _embed_children(parents: list[ParentText], child_tokens: int) -> list[ChildDraft]:
+    """Split each parent into passages and embed them. Every parent gets at least one child."""
+    children: list[ChildDraft] = []
+    to_embed: list[tuple[ChildDraft, str]] = []
+    for p in parents:
+        pieces = split_children(p.text, child_tokens)
+        for i, piece in enumerate(pieces):
+            child = ChildDraft(p.chunk_id, i, piece, [])
+            children.append(child)
+            if len(pieces) == 1 and p.embedding is not None:
+                child.embedding = p.embedding  # same text as the parent
+            else:
+                to_embed.append((child, with_header(piece, p.doc_title, p.version_no, p.section_path)))
+    if to_embed:
+        vectors = get_embedder().embed_documents([t for _, t in to_embed])
+        for (child, _), vec in zip(to_embed, vectors, strict=True):
+            child.embedding = vec
+    return children
+
+
+def index_children(child_tokens: int | None = None) -> dict:
+    """(Re)build the child passages of every indexed chunk from the stored text.
+
+    Lets an existing corpus switch to parent-child retrieval, or change ``child_tokens``, without
+    parsing or re-uploading the documents.
+    """
+    size = child_tokens or get_settings().run_config().chunking.child_tokens
+    with session_scope() as s:
+        stmt = (
+            select(
+                Chunk.id,
+                Chunk.text,
+                Document.title,
+                DocumentVersion.version_no,
+                Chunk.section_path,
+                Chunk.embedding,
+            )
+            .join(DocumentVersion, DocumentVersion.id == Chunk.version_id)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(DocumentVersion.is_current.is_(True))
+            .order_by(Chunk.document_id, Chunk.ordinal)
+        )
+        parents = [ParentText(*row) for row in s.execute(stmt)]
+    children = _embed_children(parents, size)
+    with session_scope() as s:
+        # a document may have been replaced or retired while its passages were being embedded
+        texts = dict(s.execute(select(Chunk.id, Chunk.text)).all())
+        live = {p.chunk_id for p in parents if texts.get(p.chunk_id) == p.text}
+        s.execute(delete(ChildChunk).where(ChildChunk.chunk_id.in_(live)))
+        rows = [c.row() for c in children if c.chunk_id in live]
+        s.add_all(rows)
+        bump_corpus_version(s)
+    report = {"chunks": len(live), "child_chunks": len(rows)}
+    log_event(log, "child passages indexed", **report)
+    return report
 
 
 def _smoke_check(parsed, doc_id: str) -> dict:

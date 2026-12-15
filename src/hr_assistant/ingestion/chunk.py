@@ -33,10 +33,13 @@ class ChunkDraft:
         return hashlib.sha256(self.text.encode()).hexdigest()
 
     def embedding_text(self, doc_title: str, version_no: int) -> str:
-        header = (
-            f"[{doc_title} v{version_no} · {self.section_path}]" if self.section_path else f"[{doc_title}]"
-        )
-        return f"{header}\n{self.text}"
+        return with_header(self.text, doc_title, version_no, self.section_path)
+
+
+def with_header(text: str, doc_title: str, version_no: int, section_path: str) -> str:
+    """Text to embed: the passage under a one-line header saying where it comes from."""
+    header = f"[{doc_title} v{version_no} · {section_path}]" if section_path else f"[{doc_title}]"
+    return f"{header}\n{text}"
 
 
 @dataclass
@@ -164,3 +167,54 @@ def chunk_document(parsed: ParsedDocument, cfg: ChunkingConfig | None = None) ->
 
 def chunk_id(version_id: str, ordinal: int) -> str:
     return "c_" + hashlib.sha1(f"{version_id}:{ordinal}".encode()).hexdigest()[:16]
+
+
+def _split_table(lines: list[str], max_tokens: int) -> list[str]:
+    """Split a Markdown table between rows, repeating the header so each piece reads alone."""
+    has_header = len(lines) > 2 and set(lines[1]) <= set("|-: ")
+    header, rows = (lines[:2], lines[2:]) if has_header else ([], lines)
+    pieces: list[str] = []
+    buf: list[str] = []
+    for row in rows:
+        if buf and count_tokens("\n".join([*header, *buf, row])) > max_tokens:
+            pieces.append("\n".join([*header, *buf]))
+            buf = []
+        buf.append(row)
+    if buf:
+        pieces.append("\n".join([*header, *buf]))
+    return pieces
+
+
+def split_children(text: str, max_tokens: int) -> list[str]:
+    """Split a chunk into small passages for parent-child retrieval.
+
+    Paragraphs are packed together up to ``max_tokens``; longer ones are split between sentences
+    and tables between rows. There is no overlap because the whole parent is returned anyway. A
+    chunk that is already small comes back as a single passage.
+    """
+    if count_tokens(text) <= max_tokens:
+        return [text]
+    children: list[str] = []
+    buf = ""
+
+    def flush() -> None:
+        nonlocal buf
+        if buf:
+            children.append(buf)
+        buf = ""
+
+    for para in text.split("\n\n"):
+        lines = para.strip().split("\n")
+        start = next((i for i, line in enumerate(lines) if line.startswith("|")), len(lines))
+        lead, table = "\n".join(lines[:start]).strip(), lines[start:]
+        for piece in _split_long(lead, max_tokens) if lead else []:
+            candidate = f"{buf}\n\n{piece}" if buf else piece
+            if buf and count_tokens(candidate) > max_tokens:
+                flush()
+                candidate = piece
+            buf = candidate
+        if table:
+            flush()
+            children.extend(_split_table(table, max_tokens))
+    flush()
+    return children

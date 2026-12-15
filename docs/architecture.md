@@ -27,6 +27,7 @@ The request costs at most 2 retrievals and 2 generations (with multi-query on, e
 - **BM25**: `rank_bm25` over title + section path + chunk text, rebuilt in memory whenever `corpus_state.version` changes (every ingest, new version or retirement bumps it).
 - **Fusion**: Reciprocal Rank Fusion, `score = sum(w_r / (60 + rank_r))`, default weights 0.6 vector / 0.4 BM25.
 - **Multi-query** (`retrieval.multi_query`, off by default): the small model writes `multi_query_count` (3) rephrasings of the question in policy vocabulary. Each one gets its own vector and BM25 lists in the same RRF fusion (weight `multi_query_weight` relative to the original), and fused scores are divided by the total query weight so `min_fused_score` keeps its meaning. Reranking, compression and the debug ranks use the original question. If the expansion call fails or the time budget is low, the original question is searched alone. The queries used are returned in the turn's `search_queries` debug field. Costs one extra small-model call per retrieval.
+- **Parent-child** (`retrieval.parent_child`, off by default): vector and BM25 search run over child passages of about `chunking.child_tokens` (120) tokens, so one specific sentence or table row is not diluted by the rest of its section. Each hit is mapped to its parent chunk at its best-ranked passage before fusion, so reranking, thresholds, answers and citations all keep working on whole chunks. A parent is a normal chunk: a full section, or one part of a section longer than `target_tokens`. Chunks that have no children yet are searched whole.
 - **Rerank**: FlashRank `ms-marco-MiniLM-L-12-v2` on the top 20, keep 6 with score >= 0.30. If the reranker is unavailable, the fused order is used.
 - Every knob lives in `configs/*.yaml`, so the eval pipeline can compare settings.
 
@@ -36,13 +37,14 @@ The request costs at most 2 retrievals and 2 generations (with multi-query on, e
 
 - **Parse** (PyMuPDF): text per page with font sizes; tables become Markdown; lines in the top/bottom page margins and lines repeated on most pages are dropped; headings are detected from size, bold and numbering (`3.2 Carry forward`).
 - **Chunk**: section-aware, never across a heading except that sections under 40 tokens fold into the next one; long sections split on sentence boundaries with overlap. The embedding text gets a header `[Title vN · section path]`.
+- **Child passages** (only when `retrieval.parent_child` is on in the config at `RUN_CONFIG_PATH`): chunks are split between paragraphs and sentences, tables between rows with the header repeated, and stored with their own embeddings in `child_chunk`. `hr-assistant index-children` builds them from the stored text for documents that are already indexed; run it again after changing `child_tokens`.
 - **Index**: in one transaction, insert chunks, mark the new version current, end-date and remove chunks of the previous version, bump the corpus version.
 - **Verify**: three smoke queries from the document's own headings must find the document.
 - Failures carry a code (`PDF_ENCRYPTED`, `PDF_CORRUPT`, `NO_TEXT_AFTER_OCR`, ...) and leave the previous version current.
 
 ## Data model
 
-`document` 1-n `document_version` 1-n `chunk` (+ `ingestion_job`), plus `thread`, `message_log` (redacted), `feedback`, `eval_run`, `corpus_state`. LangGraph manages its own checkpoint tables.
+`document` 1-n `document_version` 1-n `chunk` 1-n `child_chunk` (+ `ingestion_job`), plus `thread`, `message_log` (redacted), `feedback`, `eval_run`, `corpus_state`. LangGraph manages its own checkpoint tables.
 
 ## Safety
 

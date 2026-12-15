@@ -101,6 +101,16 @@ def ingest_dir(
         raise typer.Exit(1)
 
 
+@app.command("index-children")
+def index_children_cmd() -> None:
+    """Build child passages for documents that are already indexed (parent-child retrieval)."""
+    from .ingestion.pipeline import index_children
+
+    _boot()
+    report = index_children()
+    typer.echo(f"{report['child_chunks']} child passages for {report['chunks']} chunks")
+
+
 @app.command("list")
 def list_docs() -> None:
     """List documents and their current version."""
