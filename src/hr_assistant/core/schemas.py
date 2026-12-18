@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 AnswerStatus = Literal["answered", "partial", "conflicting", "no_evidence", "clarify"]
 Category = Literal["leave", "gratuity", "insurance", "travel", "wfh", "settlement", "conduct", "other"]
 THREAD_ID_PATTERN = r"^[A-Za-z0-9:_\-]{8,160}$"
+DocumentId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")]
 
 
 class RetrievedChunk(BaseModel):
@@ -71,9 +72,30 @@ class Citation(BaseModel):
 # ------------------------------------------------------------------ API: chat
 
 
+class ChatFilters(BaseModel):
+    """Restrict retrieval for one turn. Empty lists mean "no restriction"; both lists must match."""
+
+    categories: list[Category] = Field(
+        default_factory=list, max_length=8, description="Only search documents in these categories."
+    )
+    document_ids: list[DocumentId] = Field(
+        default_factory=list, max_length=20, description="Only search these documents (ids are slugs)."
+    )
+
+    @field_validator("categories", "document_ids")
+    @classmethod
+    def _dedupe(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(v))
+
+    @property
+    def active(self) -> bool:
+        return bool(self.categories or self.document_ids)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     thread_id: str | None = Field(default=None, pattern=THREAD_ID_PATTERN)
+    filters: ChatFilters | None = None
 
     @field_validator("message")
     @classmethod

@@ -26,7 +26,7 @@ from ..core.providers import get_llm
 from ..core.schemas import AnswerDraft, EvidenceGrade
 from ..core.settings import RunConfig, get_settings
 from ..retrieval.multi_query import expand_query
-from ..retrieval.retriever import HybridRetriever
+from ..retrieval.retriever import Filters, HybridRetriever
 from .safety import (
     NO_EVIDENCE_REPLY,
     PERSONAL_DATA_REPLY,
@@ -42,6 +42,7 @@ log = get_logger(__name__)
 class AgentState(TypedDict, total=False):
     messages: Annotated[list[BaseMessage], add_messages]  # thread history (checkpointed)
     question: str
+    filters: dict | None  # per-turn retrieval filters: {"categories": [...], "document_ids": [...]}
     standalone_q: str
     search_queries: list[str]
     chunks: list[dict]
@@ -157,7 +158,9 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             extra, res = expand_query(q, rcfg.multi_query_count, prompts["multi_query"]["system"])
             if res is not None:
                 update["usage"] = _add_usage(state, res)
-        chunks = retriever.search(q, extra_queries=extra)
+        f = state.get("filters") or {}
+        filters = Filters(categories=f.get("categories") or None, document_ids=f.get("document_ids") or None)
+        chunks = retriever.search(q, filters, extra_queries=extra)
         return {
             "chunks": [c.model_dump(mode="json") for c in chunks],
             "search_queries": [q, *extra],
@@ -317,6 +320,7 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "chunk_ids": [c["chunk_id"] for c in chunks],
             "standalone_q": state.get("standalone_q"),
             "search_queries": state.get("search_queries") or [],
+            "filters": state.get("filters"),
             "flags": flags,
             "grade": state.get("grade"),
             "rewrites": state.get("rewrites", 0),

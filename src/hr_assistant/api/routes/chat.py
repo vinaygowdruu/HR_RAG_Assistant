@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ...agent.service import AssistantService, ThreadAccessError
@@ -17,11 +17,22 @@ router = APIRouter(prefix="/v1", tags=["chat"])
 log = get_logger(__name__)
 
 
+def _filters(body: ChatRequest, svc: AssistantService) -> dict | None:
+    """Validated per-turn filters, or None. Unknown or retired document ids are a 422, not an empty answer."""
+    f = body.filters
+    if f is None or not f.active:
+        return None
+    unknown = svc.unknown_documents(f.document_ids)
+    if unknown:
+        raise HTTPException(422, detail=f"unknown or retired document_ids: {', '.join(unknown)}")
+    return f.model_dump()
+
+
 @router.post("/chat", response_model=ChatResponse)
 def chat(
     body: ChatRequest, p: Principal = Depends(rate_limited), svc: AssistantService = Depends(get_service)
 ) -> ChatResponse:
-    turn = svc.ask(p.user_id, body.message, body.thread_id)
+    turn = svc.ask(p.user_id, body.message, body.thread_id, _filters(body, svc))
     return ChatResponse(
         request_id=request_id_var.get() or "",
         thread_id=turn.thread_id,
@@ -43,14 +54,15 @@ def _sse(event: str, data: dict) -> str:
 def chat_stream(
     body: ChatRequest, p: Principal = Depends(rate_limited), svc: AssistantService = Depends(get_service)
 ) -> StreamingResponse:
-    # Resolve ownership before streaming starts so a foreign thread_id gets a clean 403.
+    # Validate filters and resolve ownership before streaming starts, so errors get a clean status code.
+    filters = _filters(body, svc)
     if body.thread_id:
         svc.resolve_thread(p.user_id, body.thread_id, body.message)
     rid = request_id_var.get() or ""
 
     def events() -> Iterator[str]:
         try:
-            for event, data in svc.ask_stream(p.user_id, body.message, body.thread_id):
+            for event, data in svc.ask_stream(p.user_id, body.message, body.thread_id, filters):
                 yield _sse(event, data)
         except ThreadAccessError:
             yield _sse(

@@ -9,7 +9,7 @@
 | --- | --- |
 | `screen` | Flags prompt-injection attempts (for review only) and routes personal-record questions to a fixed reply |
 | `condense` | Rewrites a follow-up into a standalone question from the last 4 turns |
-| `retrieve` | Hybrid search restricted to current document versions (plus rephrasings when multi-query is on) |
+| `retrieve` | Hybrid search restricted to current document versions and the turn's `filters` (plus rephrasings when multi-query is on) |
 | `grade` | Labels evidence relevant / irrelevant / ambiguous (small model) |
 | `rewrite` | Rewrites the query in policy vocabulary, at most once |
 | `generate` | Structured answer (`status`, `answer`, `used_sources`, `unanswered_parts`) from `<policy_context>` only |
@@ -28,6 +28,7 @@ The request costs at most 2 retrievals and 2 generations (with multi-query on, e
 - **Fusion**: Reciprocal Rank Fusion, `score = sum(w_r / (60 + rank_r))`, default weights 0.6 vector / 0.4 BM25.
 - **Multi-query** (`retrieval.multi_query`, off by default): the small model writes `multi_query_count` (3) rephrasings of the question in policy vocabulary. Each one gets its own vector and BM25 lists in the same RRF fusion (weight `multi_query_weight` relative to the original), and fused scores are divided by the total query weight so `min_fused_score` keeps its meaning. Reranking, compression and the debug ranks use the original question. If the expansion call fails or the time budget is low, the original question is searched alone. The queries used are returned in the turn's `search_queries` debug field. Costs one extra small-model call per retrieval.
 - **Parent-child** (`retrieval.parent_child`, off by default): vector and BM25 search run over child passages of about `chunking.child_tokens` (120) tokens, so one specific sentence or table row is not diluted by the rest of its section. Each hit is mapped to its parent chunk at its best-ranked passage before fusion, so reranking, thresholds, answers and citations all keep working on whole chunks. A parent is a normal chunk: a full section, or one part of a section longer than `target_tokens`. Chunks that have no children yet are searched whole.
+- **Metadata filters**: a chat request may carry `filters: {categories, document_ids}`. They reach the retriever through the graph state for that turn only (every turn sets them, so a filter never leaks into the next question of the thread). BM25 and the SQLite vector search skip chunks outside the filter; on Postgres a filtered vector search is an exact scan over the allowed chunk (or child passage) ids instead of an HNSW lookup, so a narrow filter cannot come back empty because of approximate-index recall. The filters used are returned in the turn's `filters` debug field and the `chat turn` log line.
 - **Rerank**: FlashRank `ms-marco-MiniLM-L-12-v2` on the top 20, keep 6 with score >= 0.30. If the reranker is unavailable, the fused order is used.
 - Every knob lives in `configs/*.yaml`, so the eval pipeline can compare settings.
 

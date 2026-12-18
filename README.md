@@ -148,6 +148,14 @@ curl -s localhost:8000/v1/chat -H "X-API-Key: change-me-employee" \
 
 `status` is one of `answered`, `partial`, `conflicting`, `no_evidence`, `clarify`.
 
+To search only some policies, add `filters` to a `/chat` or `/chat/stream` body. Both lists are optional, a chunk must match both when both are given, and the filter applies to that turn only:
+
+```json
+{"message": "How many days can I carry forward?", "filters": {"categories": ["leave"], "document_ids": ["leave-policy"]}}
+```
+
+Categories are `leave`, `gratuity`, `insurance`, `travel`, `wfh`, `settlement`, `conduct` and `other`; document ids are slugs, the same `document_id` that citations and the document inventory return. An unknown category, or a document id that does not exist or has been retired, returns `422 VALIDATION_ERROR`.
+
 ## Authentication
 
 - `AUTH_MODE=api_key` (default): `API_KEYS="key:user_id:role1|role2,..."`. Send `X-API-Key: <key>` or `Authorization: Bearer <key>`.

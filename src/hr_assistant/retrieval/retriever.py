@@ -8,7 +8,9 @@ fusion, and scores are divided by the total query weight so thresholds keep thei
 With parent-child retrieval, both searches run over small child passages and every hit is mapped
 to its parent chunk before fusion, so the results (and their citations) are still whole chunks.
 
-Only chunks of *current* document versions are ever returned.
+Only chunks of *current* document versions are ever returned. ``Filters`` (category, document)
+restrict every list before fusion; on Postgres a filtered vector search is an exact scan over the
+allowed chunks, so a narrow filter never comes back empty because of approximate-index recall.
 """
 
 from __future__ import annotations
@@ -37,6 +39,10 @@ _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retrieval")
 class Filters:
     categories: list[str] | None = None
     document_ids: list[str] | None = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self.categories or self.document_ids)
 
     def allows(self, meta) -> bool:
         if self.categories and meta.category not in self.categories:
@@ -131,44 +137,73 @@ class HybridRetriever:
             q /= np.linalg.norm(q) or 1.0
             return self._collect(np.argsort(-(index.embeddings @ q)), index.metas, k, filters)
         if get_engine().dialect.name == "postgresql":
-            limit = k * 3 if (filters.categories or filters.document_ids) else k
+            # snapshot chunks are all current, so the allowed ids already exclude old versions
+            allowed = [m.chunk_id for m in snap.metas if filters.allows(m)] if filters.active else None
+            if allowed == []:
+                return []
             if isinstance(index, ChildIndex):
-                return self._pg_children(qvec, index, snap, k, limit, filters)
-            sql = text(
-                "SELECT c.id FROM chunk c JOIN document_version v ON v.id = c.version_id "
-                "WHERE v.is_current ORDER BY c.embedding <=> CAST(:q AS vector) LIMIT :k"
-            )
+                return self._pg_children(qvec, index, snap, k, allowed)
             qliteral = "[" + ",".join(f"{x:.7f}" for x in qvec) + "]"
+            if allowed is None:
+                sql = (
+                    "SELECT c.id FROM chunk c JOIN document_version v ON v.id = c.version_id "
+                    "WHERE v.is_current ORDER BY c.embedding <=> CAST(:q AS vector) LIMIT :k"
+                )
+                params: dict = {"q": qliteral, "k": k}
+            else:
+                # MATERIALIZED keeps the planner off the HNSW index: exact search over the subset
+                sql = (
+                    "WITH c AS MATERIALIZED (SELECT id, embedding FROM chunk WHERE id = ANY(:ids)) "
+                    "SELECT id FROM c ORDER BY embedding <=> CAST(:q AS vector) LIMIT :k"
+                )
+                params = {"q": qliteral, "k": k, "ids": allowed}
             with session_scope() as s:
-                ids = list(s.scalars(sql, {"q": qliteral, "k": limit}))
+                ids = list(s.scalars(text(sql), params))
             return [i for i in ids if i in snap.by_id and filters.allows(snap.by_id[i])][:k]
         return []
 
     @staticmethod
     def _pg_children(
-        qvec: Sequence[float], index: ChildIndex, snap: CorpusSnapshot, k: int, limit: int, filters: Filters
+        qvec: Sequence[float], index: ChildIndex, snap: CorpusSnapshot, k: int, allowed: list[str] | None
     ) -> list[str]:
-        """pgvector search over child passages, plus whole chunks that have no children yet."""
+        """pgvector search over child passages, plus whole chunks that have no children yet.
+
+        ``allowed`` (parent chunk ids that pass the filters) switches to an exact scan of their passages.
+        """
         # several passages of one parent can rank together, so fetch more rows than parents needed
-        params = {"q": "[" + ",".join(f"{x:.7f}" for x in qvec) + "]", "k": min(limit * 4, 1000)}
+        params: dict = {"q": "[" + ",".join(f"{x:.7f}" for x in qvec) + "]", "k": min(k * 4, 1000)}
+        uncovered = index.uncovered
+        if allowed is not None:
+            keep = set(allowed)
+            uncovered = [cid for cid in uncovered if cid in keep]
         hits: list[tuple[str, float]] = []
         with session_scope() as s:
-            # the HNSW index returns at most ef_search rows (40 by default)
-            s.execute(text("SELECT set_config('hnsw.ef_search', :n, true)"), {"n": str(max(params["k"], 40))})
-            sql = (
-                "SELECT chunk_id, embedding <=> CAST(:q AS vector) AS dist "
-                "FROM child_chunk ORDER BY dist LIMIT :k"
-            )
-            hits += [(r[0], r[1]) for r in s.execute(text(sql), params)]
-            if index.uncovered:
+            if allowed is None:
+                # the HNSW index returns at most ef_search rows (40 by default)
+                s.execute(
+                    text("SELECT set_config('hnsw.ef_search', :n, true)"), {"n": str(max(params["k"], 40))}
+                )
+                sql = (
+                    "SELECT chunk_id, embedding <=> CAST(:q AS vector) AS dist "
+                    "FROM child_chunk ORDER BY dist LIMIT :k"
+                )
+                hits += [(r[0], r[1]) for r in s.execute(text(sql), params)]
+            else:
+                sql = (
+                    "WITH cc AS MATERIALIZED "
+                    "(SELECT chunk_id, embedding FROM child_chunk WHERE chunk_id = ANY(:ids)) "
+                    "SELECT chunk_id, embedding <=> CAST(:q AS vector) AS dist FROM cc ORDER BY dist LIMIT :k"
+                )
+                hits += [(r[0], r[1]) for r in s.execute(text(sql), {**params, "ids": allowed})]
+            if uncovered:
                 sql = (
                     "WITH c AS MATERIALIZED (SELECT id, embedding FROM chunk WHERE id = ANY(:ids)) "
                     "SELECT id, embedding <=> CAST(:q AS vector) AS dist FROM c ORDER BY dist LIMIT :k"
                 )
-                hits += [(r[0], r[1]) for r in s.execute(text(sql), {**params, "ids": index.uncovered})]
+                hits += [(r[0], r[1]) for r in s.execute(text(sql), {**params, "ids": uncovered})]
         hits.sort(key=lambda h: h[1])
         ids = dict.fromkeys(cid for cid, _ in hits)
-        return [i for i in ids if i in snap.by_id and filters.allows(snap.by_id[i])][:k]
+        return [i for i in ids if i in snap.by_id][:k]
 
     def _bm25(self, query: str, snap: CorpusSnapshot, k: int, filters: Filters) -> list[str]:
         index = self._index(snap)
@@ -270,6 +305,9 @@ class HybridRetriever:
             "queries": queries,
             "reranked": reranked,
             "parent_child": isinstance(self._index(snap), ChildIndex),
+            "filters": {"categories": filters.categories, "document_ids": filters.document_ids}
+            if filters.active
+            else None,
             "returned": [r.chunk_id for r in results],
             "corpus_version": snap.version,
         }

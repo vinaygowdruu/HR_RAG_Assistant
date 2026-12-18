@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
-from ..core.db import MessageLog, Thread, session_scope, utcnow
+from ..core.db import DocumentVersion, MessageLog, Thread, session_scope, utcnow
 from ..core.logging import get_logger, log_event
 from ..core.pii import redact
 from ..core.settings import RunConfig, get_settings
@@ -190,6 +190,7 @@ class AssistantService:
             rewrites=result.get("rewrites"),
             revisions=result.get("revisions"),
             injection=(result.get("flags") or {}).get("injection"),
+            filters=result.get("filters"),
             trace_id=trace_id,
         )
         return message_id
@@ -209,6 +210,7 @@ class AssistantService:
                 for k in (
                     "standalone_q",
                     "search_queries",
+                    "filters",
                     "grade",
                     "rewrites",
                     "revisions",
@@ -218,18 +220,41 @@ class AssistantService:
             },
         )
 
-    def ask(self, user_id: str, message: str, thread_id: str | None = None) -> TurnResult:
+    @staticmethod
+    def _input(message: str, filters: dict | None) -> dict:
+        # always set "filters" so a filter from an earlier turn of the thread never carries over
+        active = {k: list(v) for k, v in (filters or {}).items() if v}
+        return {"question": message, "filters": active or None}
+
+    def unknown_documents(self, document_ids: list[str]) -> list[str]:
+        """Ids that are not a document with a current (searchable) version."""
+        if not document_ids:
+            return []
+        with session_scope() as s:
+            known = set(
+                s.scalars(
+                    select(DocumentVersion.document_id).where(
+                        DocumentVersion.document_id.in_(document_ids), DocumentVersion.is_current.is_(True)
+                    )
+                )
+            )
+        return [d for d in document_ids if d not in known]
+
+    def ask(
+        self, user_id: str, message: str, thread_id: str | None = None, filters: dict | None = None
+    ) -> TurnResult:
+        """``filters`` restricts retrieval for this turn only: ``{"categories": [...], "document_ids": [...]}``."""
         tid = self.resolve_thread(user_id, thread_id, message)
         run_id = uuid.uuid4()
         start = time.perf_counter()
-        state = self.graph.invoke({"question": message}, self._config(tid, run_id, user_id))
+        state = self.graph.invoke(self._input(message, filters), self._config(tid, run_id, user_id))
         result = state["result"]
         latency = int((time.perf_counter() - start) * 1000)
         mid = self._record(user_id, tid, message, result, str(run_id), latency)
         return self._to_turn(tid, mid, str(run_id), result)
 
     def ask_stream(
-        self, user_id: str, message: str, thread_id: str | None = None
+        self, user_id: str, message: str, thread_id: str | None = None, filters: dict | None = None
     ) -> Iterator[tuple[str, dict]]:
         """Yields (event, data). The answer is streamed only after it has passed the output checks."""
         tid = self.resolve_thread(user_id, thread_id, message)
@@ -238,7 +263,7 @@ class AssistantService:
         yield "thread", {"thread_id": tid}
         result: dict | None = None
         for update in self.graph.stream(
-            {"question": message}, self._config(tid, run_id, user_id), stream_mode="updates"
+            self._input(message, filters), self._config(tid, run_id, user_id), stream_mode="updates"
         ):
             for node, values in update.items():
                 if node in _STATUS_FOR_NODE:

@@ -5,7 +5,7 @@ Planned improvements, roughly one per day. Ticked items are done.
 ## Retrieval and answer quality
 - [x] 1. Multi-query retrieval: generate 3 rephrasings of the question and fuse their results
 - [x] 2. Parent-child chunks: search small chunks, return the parent section
-- [ ] 3. Metadata filters (category, document) in the chat API
+- [x] 3. Metadata filters (category, document) in the chat API
 - [ ] 4. Self-RAG support check: LLM pass that verifies each sentence against its source
 - [ ] 5. Conflicting-policy detection that returns status `conflicting`
 - [ ] 6. Semantic answer cache for near-identical questions
