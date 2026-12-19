@@ -13,13 +13,17 @@
 | `grade` | Labels evidence relevant / irrelevant / ambiguous (small model) |
 | `rewrite` | Rewrites the query in policy vocabulary, at most once |
 | `generate` | Structured answer (`status`, `answer`, `used_sources`, `unanswered_parts`) from `<policy_context>` only |
-| `check` | Validates citation markers and numbers against the sources |
+| `check` | Validates citation markers and numbers against the sources; with `agent.support_check` on, the small model also verifies every sentence (see below) |
 | `revise` | One regeneration listing the unsupported sentences |
 | `finalize` | Builds citations from the sources, adds the disclaimer / HR contact, appends the turn to memory |
 
-The request costs at most 2 retrievals and 2 generations (with multi-query on, each retrieval adds one small-model call for the rephrasings). `recursion_limit` and a time budget are backstops.
+The request costs at most 2 retrievals and 2 generations (with multi-query on, each retrieval adds one small-model call for the rephrasings; with the support check on, each generation adds one small-model call). `recursion_limit` and a time budget are backstops.
 
 3. **Streaming**: `/chat/stream` emits stage events while the graph runs and streams the answer text only after it has passed the output checks, so a user never sees an unchecked claim.
+
+### Support check (Self-RAG)
+
+`agent.support_check` (off by default; `configs/support_check.yaml` turns it on) adds a model pass to `check`. The answer is split into sentences (each keeps its `[n]` markers), and the grader model gets the same `<policy_context>` plus the numbered sentences and returns a `supported` verdict for each one. A sentence must be stated or directly implied by the passages it cites, or by any passage when it cites none, so the pass catches what the number check cannot: invented conditions, loosened eligibility rules, facts attributed to the wrong source and general labour-law knowledge. Flagged sentences join the rule-based ones in the existing path: one revision that lists them, then removal and status `partial` if they are still there. At most `support_check_max_sentences` (12) sentences are checked; the rest are counted as `skipped`. The pass is skipped when the time budget is low and fails open on a model error. The turn's `support` debug field (`checked`, `unsupported`, `skipped`, `failed`) is also logged on the `chat turn` line, and eval runs record `support_flags` per question in `per_query.csv`.
 
 ## Retrieval
 
@@ -51,7 +55,7 @@ The request costs at most 2 retrievals and 2 generations (with multi-query on, e
 
 - Policy text and user text are wrapped in tags and declared as data in the system prompt.
 - The model's output is parsed into a schema; citations are built server-side from `used_sources`.
-- Numbers in the answer must appear in a cited source (`agent/safety.py`).
+- Numbers in the answer must appear in a cited source (`agent/safety.py`); optionally every sentence is verified by the grader model (`agent/support.py`).
 - Chunks with instruction-like text are flagged `suspicious` at ingestion for admin review.
 - Logs are JSON, PII-redacted (email, phone, PAN, Aadhaar-pattern, IFSC, account and card numbers) and never include credentials.
 - `hr-assistant purge` deletes threads past `RETENTION_DAYS`.

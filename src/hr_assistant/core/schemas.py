@@ -57,6 +57,20 @@ class EvidenceGrade(BaseModel):
     clarifying_question: str | None = None
 
 
+class SentenceSupport(BaseModel):
+    n: int = Field(description="Sentence number.")
+    supported: bool = Field(
+        description="True only if the cited passages (or, with no citation, any passage) state this."
+    )
+    reason: str | None = Field(default=None, description="For unsupported sentences: what is missing.")
+
+
+class SupportVerdicts(BaseModel):
+    """What the support check model must return: one verdict per answer sentence."""
+
+    verdicts: list[SentenceSupport] = Field(default_factory=list)
+
+
 class Citation(BaseModel):
     n: int
     chunk_id: str

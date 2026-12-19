@@ -50,6 +50,7 @@ hr-assistant eval run --config configs/no_rerank.yaml     # experiment
 hr-assistant eval run --config configs/multi_query.yaml   # experiment: multi-query retrieval
 hr-assistant index-children                               # once: build the child passages
 hr-assistant eval run --config configs/parent_child.yaml  # experiment: parent-child retrieval
+hr-assistant eval run --config configs/support_check.yaml # experiment: sentence-level support check
 hr-assistant eval compare reports/<baseline> reports/<experiment>
 ```
 

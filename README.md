@@ -9,7 +9,7 @@ A retrieval-augmented assistant that answers employee questions about company HR
 - **Grounded answers with citations.** Structured output forces source markers; the server builds citations from the sources actually supplied, so the model cannot invent a document or page.
 - **Hybrid retrieval.** pgvector similarity + BM25 keyword search, fused with Reciprocal Rank Fusion and reranked with FlashRank. Optional multi-query retrieval also searches three LLM rephrasings of the question and fuses all the lists. Optional parent-child retrieval searches small passages and returns the larger chunk around them.
 - **Corrective agent (CRAG-style).** A LangGraph state graph grades the evidence, rewrites the query once if nothing relevant came back, asks a clarifying question when a request is ambiguous, and abstains otherwise. Every loop is capped.
-- **Output checks.** Citation markers must reference real sources, and every number in an answer must appear in a cited passage. Unsupported sentences trigger one revision, then are removed.
+- **Output checks.** Citation markers must reference real sources, and every number in an answer must appear in a cited passage. An optional Self-RAG style support check also asks the grader model whether each sentence is stated by the passages it cites. Unsupported sentences trigger one revision, then are removed.
 - **Versioned documents.** Re-uploading the same file is a no-op; a new version replaces the old one in one transaction, so answers never mix versions. Retiring a document removes it from answers immediately.
 - **Thread memory.** Conversations persist per thread (SQLite or Postgres checkpoints), are bound to the user who created them, and survive restarts.
 - **Safety.** Prompt-injection screening, instruction-like text in documents flagged at ingestion, personal-record requests refused politely, PII redacted from logs, role-based access on every admin route.
@@ -170,6 +170,7 @@ hr-assistant eval run --config configs/no_rerank.yaml
 hr-assistant eval run --config configs/multi_query.yaml   # with multi-query retrieval
 hr-assistant index-children                        # once, before the parent-child config below
 hr-assistant eval run --config configs/parent_child.yaml  # with parent-child retrieval
+hr-assistant eval run --config configs/support_check.yaml # with the sentence-level support check
 hr-assistant eval run --retrieval-only             # no LLM calls (multi-query configs make one small-model call per question)
 hr-assistant eval compare reports/<run_a> reports/<run_b>
 ```

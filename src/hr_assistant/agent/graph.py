@@ -6,6 +6,9 @@
                                          |-> clarify          |-> finalize (partial)
                                          +-> abstain
 
+``check`` always runs the rule-based marker / number checks; with ``agent.support_check`` on it also
+asks the grader model whether each sentence is supported by its sources (Self-RAG style).
+
 Every loop has a hard cap, and a request-level time budget skips optional loops when it runs out.
 """
 
@@ -35,6 +38,7 @@ from .safety import (
     is_sensitive,
     screen_input,
 )
+from .support import verify_support
 
 log = get_logger(__name__)
 
@@ -50,6 +54,7 @@ class AgentState(TypedDict, total=False):
     clarifying_question: str | None
     draft: dict | None
     unsupported: list[str]
+    support: dict | None  # summary of the last model support check
     rewrites: int
     revisions: int
     flags: dict
@@ -123,6 +128,7 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "grade": None,
             "clarifying_question": None,
             "unsupported": [],
+            "support": None,
             "search_queries": [],
             "result": {},
             "usage": {"tokens_in": 0, "tokens_out": 0, "models": []},
@@ -260,7 +266,22 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "status": result.status,
             "used_sources": result.used_sources,
         }
-        return {"draft": new_draft, "unsupported": result.unsupported_sentences}
+        unsupported = list(result.unsupported_sentences)
+        update: dict[str, Any] = {}
+        if acfg.support_check and result.status != "no_evidence" and result.answer and not out_of_time(state):
+            support = verify_support(
+                result.answer,
+                sources,
+                prompts["support_check"]["system"],
+                context=_format_sources(chunks),
+                max_sentences=acfg.support_check_max_sentences,
+            )
+            if support.result is not None:
+                update["usage"] = _add_usage(state, support.result)
+            # the rule-based check may already have flagged the same sentence
+            unsupported += [s for s in support.unsupported if not any(s in u or u in s for u in unsupported)]
+            update["support"] = support.summary()
+        return {"draft": new_draft, "unsupported": unsupported, **update}
 
     def revise(state: AgentState) -> dict:
         return {"revisions": state.get("revisions", 0) + 1}
@@ -325,6 +346,7 @@ def build_graph(config: RunConfig | None = None, retriever: HybridRetriever | No
             "grade": state.get("grade"),
             "rewrites": state.get("rewrites", 0),
             "revisions": state.get("revisions", 0),
+            "support": state.get("support"),
             "usage": state.get("usage") or {},
         }
         return {

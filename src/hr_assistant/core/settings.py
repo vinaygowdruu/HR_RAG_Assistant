@@ -45,6 +45,8 @@ class AgentConfig(BaseModel):
     corrective: bool = True  # CRAG-style grade / rewrite / clarify
     max_rewrites: int = 1
     max_revisions: int = 1
+    support_check: bool = False  # model pass that verifies every answer sentence against its sources
+    support_check_max_sentences: int = 12
     request_budget_s: float = 25.0
     recursion_limit: int = 12
 

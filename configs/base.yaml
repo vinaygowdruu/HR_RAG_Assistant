@@ -24,6 +24,8 @@ agent:
   corrective: true         # grade evidence, rewrite once, ask to clarify
   max_rewrites: 1
   max_revisions: 1
+  support_check: false     # grader model verifies each answer sentence (see configs/support_check.yaml)
+  support_check_max_sentences: 12
   request_budget_s: 25
   recursion_limit: 12
 

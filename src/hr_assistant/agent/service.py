@@ -189,6 +189,7 @@ class AssistantService:
             latency_ms=latency_ms,
             rewrites=result.get("rewrites"),
             revisions=result.get("revisions"),
+            support=result.get("support"),
             injection=(result.get("flags") or {}).get("injection"),
             filters=result.get("filters"),
             trace_id=trace_id,
@@ -214,6 +215,7 @@ class AssistantService:
                     "grade",
                     "rewrites",
                     "revisions",
+                    "support",
                     "chunk_ids",
                     "flags",
                 )

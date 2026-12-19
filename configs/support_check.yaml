@@ -1,0 +1,3 @@
+extends: base.yaml
+agent:
+  support_check: true      # grader model verifies every answer sentence against its cited sources

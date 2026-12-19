@@ -160,6 +160,7 @@ def evaluate(
                     "citations": ";".join(f"{c['document_id']}#p{c['page']}" for c in turn.citations),
                     "rewrites": turn.debug.get("rewrites"),
                     "revisions": turn.debug.get("revisions"),
+                    "support_flags": (turn.debug.get("support") or {}).get("unsupported"),
                 }
             )
             if ragas:

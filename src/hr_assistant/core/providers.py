@@ -301,7 +301,7 @@ class FakeChat:
         return LLMResult("", self.model)
 
     def structured(self, task, system, user, schema, *, role="answer", payload=None) -> LLMResult:
-        from .schemas import AnswerDraft, EvidenceGrade
+        from .schemas import AnswerDraft, EvidenceGrade, SentenceSupport, SupportVerdicts
 
         payload = payload or {}
         question: str = payload.get("question", "")
@@ -346,6 +346,21 @@ class FakeChat:
                 used = sorted({int(n) for n in re.findall(r"\[(\d+)\]", " ".join(sentences))})
                 draft = AnswerDraft(status="answered", answer=" ".join(sentences), used_sources=used)
             return LLMResult(draft, self.model)
+
+        if schema is SupportVerdicts:
+            # supported when most of the sentence's content words appear in the passages it cites
+            texts = {src["n"]: src["text"] for src in sources}
+            verdicts = []
+            for item in payload.get("sentences", []):
+                pool = [texts[n] for n in item.get("cited") or texts if n in texts]
+                vocab = {_stem(w) for t in pool for w in tokenize(t)}
+                words = {_stem(w) for w in tokenize(item["text"]) if len(w) > 2 and not w.isdigit()}
+                share = len(words & vocab) / len(words) if words else 1.0
+                ok = share >= 0.6
+                verdicts.append(
+                    SentenceSupport(n=item["n"], supported=ok, reason=None if ok else "not in the sources")
+                )
+            return LLMResult(SupportVerdicts(verdicts=verdicts), self.model)
 
         raise NotImplementedError(f"FakeChat has no behaviour for {schema.__name__}")
 
